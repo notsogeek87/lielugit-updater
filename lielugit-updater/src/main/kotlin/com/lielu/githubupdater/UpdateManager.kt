@@ -2,6 +2,7 @@ package com.lielu.githubupdater
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.os.Build
 import com.lielu.githubupdater.core.ApkDownloader
 import com.lielu.githubupdater.core.ApkInstaller
@@ -14,11 +15,14 @@ import com.lielu.githubupdater.core.SharedPreferencesUpdateStore
 import com.lielu.githubupdater.core.UpdateChecker
 import com.lielu.githubupdater.core.UpdateStore
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -56,6 +60,13 @@ public class UpdateManager internal constructor(
     private val downloader = ApkDownloader(transport, downloadsDir)
     private val installer = ApkInstaller(appContext, downloadsDir)
 
+    private data class DownloadedApk(val file: File, val update: UpdateInfo, val sha256: ByteArray)
+
+    @Volatile
+    private var downloadedApk: DownloadedApk? = null
+    private val downloadMutex = Mutex()
+    private val installationInProgress = AtomicBoolean()
+
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
 
     /** Current state of the update flow. */
@@ -91,18 +102,20 @@ public class UpdateManager internal constructor(
      * @throws UpdateException with [UpdateError.NetworkError], [UpdateError.DownloadError] or
      *   [UpdateError.ChecksumMismatch].
      */
-    public suspend fun downloadUpdate(update: UpdateInfo): File {
+    public suspend fun downloadUpdate(update: UpdateInfo): File = downloadMutex.withLock {
+        downloadedApk = null
         try {
-            var file: File? = null
+            var download: DownloadedApk? = null
             downloader.download(update).collect { event ->
                 when (event) {
                     is DownloadEvent.Progress -> _state.value = UpdateState.Downloading(event.value)
-                    is DownloadEvent.Done -> file = event.file
+                    is DownloadEvent.Done -> download = DownloadedApk(event.file, update, event.sha256)
                 }
             }
-            val apk = checkNotNull(file) { "Download flow completed without a file" }
-            _state.value = UpdateState.Downloaded(apk)
-            return apk
+            val apk = checkNotNull(download) { "Download flow completed without a file" }
+            downloadedApk = apk
+            _state.value = UpdateState.Downloaded(apk.file)
+            apk.file
         } catch (e: UpdateException) {
             _state.value = UpdateState.Error(e.error)
             throw e
@@ -114,21 +127,36 @@ public class UpdateManager internal constructor(
 
     /**
      * Starts Android's installer for [apkFile] (a file returned by [downloadUpdate]).
-     * Android asks the user to confirm; the app is restarted by the system after the update.
+     * Android may ask the user to confirm. Call from a user-initiated foreground flow.
      *
      * @throws UpdateException with [UpdateError.InstallationNotAllowed] if the user has not
      *   allowed this app to install unknown apps (see [openInstallPermissionSettings]), or
      *   [UpdateError.InstallationError].
      */
     public fun installUpdate(apkFile: File) {
+        if (!installationInProgress.compareAndSet(false, true)) return
         try {
-            installer.install(apkFile)
+            val download = downloadedApk?.takeIf { it.file == apkFile }
+                ?: throw UpdateException(UpdateError.InstallationError("Download the update before installing"))
             _state.value = UpdateState.Installing
+            installer.install(apkFile, download.update, download.sha256) { status, message ->
+                _state.value = when (status) {
+                    PackageInstaller.STATUS_SUCCESS -> UpdateState.UpToDate
+                    PackageInstaller.STATUS_FAILURE_ABORTED -> UpdateState.Downloaded(apkFile)
+                    else -> UpdateState.Error(UpdateError.InstallationError(message ?: "Android installation failed ($status)"))
+                }
+                installationInProgress.set(false)
+            }
         } catch (e: UpdateException) {
             _state.value = UpdateState.Error(e.error)
+            installationInProgress.set(false)
             throw e
         }
     }
+
+    /** Stages the APK on an IO dispatcher before committing the Android installation session. */
+    public suspend fun installUpdateAsync(apkFile: File): Unit =
+        downloadMutex.withLock { withContext(Dispatchers.IO) { installUpdate(apkFile) } }
 
     /** `true` if this app may start the installer ("Install unknown apps" granted, Android 8+). */
     public fun canInstallPackages(): Boolean = installer.canInstall()
@@ -146,7 +174,10 @@ public class UpdateManager internal constructor(
 
     /** Deletes the APKs downloaded by this library. */
     public suspend fun clearDownloads() {
-        withContext(Dispatchers.IO) { downloader.clear() }
+        downloadMutex.withLock {
+            downloadedApk = null
+            withContext(Dispatchers.IO) { downloader.clear() }
+        }
     }
 
     @Suppress("DEPRECATION")

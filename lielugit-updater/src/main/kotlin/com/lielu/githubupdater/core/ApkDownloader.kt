@@ -17,7 +17,7 @@ import kotlinx.coroutines.flow.flowOn
 
 internal sealed interface DownloadEvent {
     class Progress(val value: DownloadProgress) : DownloadEvent
-    class Done(val file: File) : DownloadEvent
+    class Done(val file: File, val sha256: ByteArray) : DownloadEvent
 }
 
 /**
@@ -45,11 +45,11 @@ internal class ApkDownloader(
             } catch (e: IOException) {
                 throw UpdateException(UpdateError.NetworkError(e.message ?: "Network unreachable", e))
             }
-            response.use {
+            val sha256 = response.use {
                 if (!it.isSuccessful) {
                     throw UpdateException(UpdateError.DownloadError("Download failed: HTTP ${it.statusCode}"))
                 }
-                val expectedSize = it.contentLength ?: update.apkSize
+                val expectedSize = update.apkSize ?: it.contentLength
                 val digest = MessageDigest.getInstance("SHA-256")
                 var downloaded = 0L
                 var lastPercentage = -1
@@ -85,20 +85,22 @@ internal class ApkDownloader(
                         UpdateError.DownloadError("Download interrupted: got $downloaded of $expectedSize bytes"),
                     )
                 }
+                val sha256 = digest.digest()
                 update.sha256?.let { expected ->
-                    val actual = digest.digest().toHex()
+                    val actual = sha256.toHex()
                     if (!actual.equals(expected, ignoreCase = true)) {
                         throw UpdateException(UpdateError.ChecksumMismatch(expected.lowercase(), actual))
                     }
                 }
                 emit(DownloadEvent.Progress(progress(downloaded, downloaded)))
+                sha256
             }
 
             if (target.exists() && !target.delete() || !partial.renameTo(target)) {
                 throw UpdateException(UpdateError.DownloadError("Cannot move the APK to ${target.name}"))
             }
             completed = true
-            emit(DownloadEvent.Done(target))
+            emit(DownloadEvent.Done(target, sha256))
         } finally {
             if (!completed) partial.delete()
         }

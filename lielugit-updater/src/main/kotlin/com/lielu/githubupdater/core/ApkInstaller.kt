@@ -1,75 +1,125 @@
 package com.lielu.githubupdater.core
 
-import android.app.Activity
-import android.content.ActivityNotFoundException
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import androidx.core.content.FileProvider
 import com.lielu.githubupdater.UpdateError
 import com.lielu.githubupdater.UpdateException
+import com.lielu.githubupdater.UpdateInfo
 import java.io.File
+import java.security.DigestInputStream
+import java.security.MessageDigest
 
-/**
- * Hands a downloaded APK to Android's package installer through a `content://` URI served by the
- * library's own FileProvider. It never uses `file://` and never bypasses the system's prompts.
- */
 internal class ApkInstaller(
     private val context: Context,
     private val directory: File,
 ) {
-    private val authority = "${context.packageName}.lielugit.updater.fileprovider"
-
-    /** `true` when the app may start the installer (always `true` before Android 8). */
     fun canInstall(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
 
-    /** The system screen where the user grants "Install unknown apps" to this app. */
-    fun permissionSettingsIntent(): Intent {
-        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    fun permissionSettingsIntent(): Intent =
+        (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
         } else {
             Intent(Settings.ACTION_SECURITY_SETTINGS)
-        }
-        return intent.addFlagsIfNeeded()
-    }
+        }).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-    fun install(apk: File) {
+    fun install(apk: File, update: UpdateInfo, sha256: ByteArray, onResult: (Int, String?) -> Unit) {
         if (!canInstall()) throw UpdateException(UpdateError.InstallationNotAllowed)
-        if (!apk.isFile) throw error("APK not found: ${apk.path}")
-        if (!isInsideDownloads(apk)) throw error("Only APKs downloaded by this library can be installed")
 
-        val uri = try {
-            FileProvider.getUriForFile(context, authority, apk)
-        } catch (e: IllegalArgumentException) {
-            throw error("Cannot share the APK: ${e.message}", e)
-        }
-        val intent = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, APK_MIME_TYPE)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            .addFlagsIfNeeded()
         try {
-            context.startActivity(intent)
-        } catch (e: ActivityNotFoundException) {
-            throw error("No package installer available", e)
-        } catch (e: SecurityException) {
-            throw error("The installer was refused: ${e.message}", e)
+            if (!apk.isFile || apk.canonicalFile.parentFile != directory.canonicalFile) {
+                throw failure("Only APKs downloaded by this library can be installed")
+            }
+            validateArchive(apk, update)
+
+            val installer = context.packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            params.setAppPackageName(context.packageName)
+            params.setSize(apk.length())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
+
+            val sessionId = installer.createSession(params)
+            var committed = false
+            val intent = Intent(context, InstallResultReceiver::class.java)
+                .setData(Uri.fromParts("lielugit-install", sessionId.toString(), null))
+            val mutable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            val callback = PendingIntent.getBroadcast(context, sessionId, intent, mutable)
+            try {
+                InstallResultReceiver.watch(context, sessionId, onResult)
+                installer.openSession(sessionId).use { session ->
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    DigestInputStream(apk.inputStream(), digest).use { input ->
+                        session.openWrite("base.apk", 0, apk.length()).use { output ->
+                            input.copyTo(output)
+                            if (!MessageDigest.isEqual(digest.digest(), sha256)) {
+                                throw failure("The downloaded APK changed before installation")
+                            }
+                            session.fsync(output)
+                        }
+                    }
+
+                    session.commit(callback.intentSender)
+                    committed = true
+                }
+            } finally {
+                if (!committed) {
+                    callback.cancel()
+                    InstallResultReceiver.forget(sessionId)
+                    runCatching { installer.abandonSession(sessionId) }
+                }
+            }
+        } catch (e: UpdateException) {
+            throw e
+        } catch (e: Exception) {
+            throw UpdateException(UpdateError.InstallationError("Cannot install the update: ${e.message}", e))
         }
     }
 
-    private fun isInsideDownloads(apk: File): Boolean =
-        apk.canonicalFile.parentFile == directory.canonicalFile
-
-    /** A non-Activity context needs NEW_TASK to start an activity. */
-    private fun Intent.addFlagsIfNeeded(): Intent =
-        apply { if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-
-    private fun error(message: String, cause: Throwable? = null) =
-        UpdateException(UpdateError.InstallationError(message, cause))
-
-    private companion object {
-        const val APK_MIME_TYPE = "application/vnd.android.package-archive"
+    @Suppress("DEPRECATION")
+    private fun validateArchive(apk: File, update: UpdateInfo) {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val archive = pm.getPackageArchiveInfo(apk.absolutePath, flags)
+            ?: throw failure("The download is not a readable, signed APK")
+        if (archive.packageName != context.packageName) {
+            throw failure("The APK belongs to a different application")
+        }
+        val installed = pm.getPackageInfo(context.packageName, flags)
+        val installedSigners = installed.currentSigners()
+        if (installedSigners.isEmpty() || archive.currentSigners() != installedSigners) {
+            throw failure("The APK signing certificate differs from the installed application")
+        }
+        val versionCode = archive.code()
+        val releaseVersion = Version.parseOrNull(update.versionName)
+        if (versionCode <= installed.code() || (update.versionCode != null && update.versionCode != versionCode) ||
+            releaseVersion == null || Version.parseOrNull(archive.versionName) != releaseVersion
+        ) {
+            throw failure("The APK version does not match the newer release")
+        }
     }
+
+    @Suppress("DEPRECATION")
+    private fun PackageInfo.currentSigners(): Set<android.content.pm.Signature> =
+        (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) signingInfo?.apkContentsSigners else signatures)
+            ?.toSet().orEmpty()
+
+    @Suppress("DEPRECATION")
+    private fun PackageInfo.code(): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) longVersionCode else versionCode.toLong()
+
+    private fun failure(message: String): UpdateException =
+        UpdateException(UpdateError.InstallationError(message))
 }

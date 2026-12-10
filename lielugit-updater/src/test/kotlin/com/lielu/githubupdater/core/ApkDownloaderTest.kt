@@ -58,6 +58,7 @@ class ApkDownloaderTest {
         val done = assertIs<DownloadEvent.Done>(events.last())
         assertEquals("app-1.2.0.apk", done.file.name)
         assertContentEquals(payload, done.file.readBytes())
+        assertContentEquals(MessageDigest.getInstance("SHA-256").digest(payload), done.sha256)
         assertEquals(listOf("app-1.2.0.apk"), leftovers())
 
         val progress = events.filterIsInstance<DownloadEvent.Progress>().map { it.value }
@@ -99,8 +100,8 @@ class ApkDownloaderTest {
     }
 
     @Test
-    fun `size announced by GitHub is enforced`() = runTest {
-        val downloader = downloader { bytesResponse(payload, announcedLength = null) }
+    fun `size announced by GitHub is enforced even when HTTP supplies a length`() = runTest {
+        val downloader = downloader { bytesResponse(payload) }
         val error = assertFailsWith<UpdateException> { downloader.run(update(size = payload.size + 1L)) }.error
         assertIs<UpdateError.DownloadError>(error)
         assertEquals(emptyList(), leftovers())

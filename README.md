@@ -11,7 +11,7 @@ it checks the latest release, downloads the APK and hands it to Android's instal
 - Robust SemVer comparison (`1.9.0 < 1.10.0`, `v1.2.3`, `release-1.2.3`, pre-releases).
 - Architecture-aware APK selection (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `universal`). It never silently picks an incompatible one.
 - Download to the app's private cache with progress, size check and optional SHA-256 verification.
-- Installation through a `content://` URI (FileProvider), never `file://`; detects the "Install unknown apps" permission.
+- Installation through Android PackageInstaller sessions, with a system confirmation when required.
 - Two runtime dependencies (see [Dependencies](#dependencies)).
 
 > **Language/SDK**: Kotlin, `minSdk 21`, `compileSdk 35`, Java 17. Package: `com.lielu.githubupdater`.
@@ -75,8 +75,6 @@ Put `gpr.user` / `gpr.token` in `~/.gradle/gradle.properties` (or the `GPR_USER`
 
 > **Step-by-step guide, including a ready-to-paste prompt for Claude Code: [docs/USING_IN_ANOTHER_PROJECT.md](docs/USING_IN_ANOTHER_PROJECT.md).**
 
-> **Auto-update playbook: [docs/auto-update-playbook.md](docs/auto-update-playbook.md).**
-
 ### From a release file (no account needed)
 
 Every GitHub Release of this repository carries `lielugit-updater-<version>.aar` and
@@ -119,6 +117,7 @@ The manifest merger adds, automatically:
 |---|---|
 | `INTERNET` permission | Query GitHub and download the APK. |
 | `REQUEST_INSTALL_PACKAGES` permission | Required by Android to ask for / use the "Install unknown apps" authorization. |
+| `UPDATE_PACKAGES_WITHOUT_USER_ACTION` permission | Requests confirmation-free self-updates on eligible Android versions. |
 | `UpdaterFileProvider` (authority `${applicationId}.lielugit.updater.fileprovider`, not exported) | Shares the downloaded APK with the installer through `content://`. It cannot conflict with your own FileProvider. |
 
 > `REQUEST_INSTALL_PACKAGES` is restricted on Google Play. This library targets apps that are
@@ -145,7 +144,7 @@ if (update != null) {
     val apk = updater.downloadUpdate(update)    // suspend; progress is published in updater.state
 
     if (updater.canInstallPackages()) {
-        updater.installUpdate(apk)              // opens Android's installer
+        updater.installUpdateAsync(apk)          // commits a PackageInstaller session off the UI thread
     } else {
         updater.openInstallPermissionSettings() // the user grants it, then call installUpdate again
     }
@@ -237,12 +236,11 @@ Architecture names are recognized as whole words in the file name (`app-arm64-v8
 
 > **APKs published on GitHub must be signed with the same key as the app already installed.**
 
-Android refuses to update an app with an APK signed by a different key (and the library never
-tries to work around that). Practically: always sign release builds with the same keystore
-(the one used for the installed version), and don't mix debug-signed and release-signed builds.
-If the signatures differ, the installer shows an error such as "App not installed"; no
-`UpdateError` can announce it beforehand because Android only checks it at install time.
-Also keep the same `applicationId` and a strictly increasing `versionCode`.
+The library checks the package name, current signing certificates, and release version before
+committing the session. It also checks the bytes staged in the session against the SHA-256 of
+the verified download. Android independently verifies the APK when it installs.
+Use the same application ID, the same signer, and a strictly increasing versionCode.
+Signing certificate rotation needs a separately tested migration.
 
 ## Android "Install unknown apps" permission
 
@@ -260,8 +258,11 @@ If you call `installUpdate()` without the authorization it throws
 `UpdateException(UpdateError.InstallationNotAllowed)`. After the user comes back from the
 settings, call `installUpdate(apk)` again (the downloaded file is still in the cache).
 
-Installation always goes through Android's system installer, which asks the user to confirm.
-The APK is exposed with a `content://` URI and `FLAG_GRANT_READ_URI_PERMISSION`.
+On Android 12 and later, the library requests an update without user action. Android may still
+require confirmation. Start the update from the foreground. The library opens Android's
+confirmation screen when required and waits for the app to return to the foreground if necessary.
+Use installUpdateAsync from a coroutine to stage the APK off the UI thread. The synchronous
+installUpdate method also commits a session and may block while copying the APK.
 
 ## Jetpack Compose integration
 
@@ -355,7 +356,7 @@ lielugit-updater/                    repository
             ├── ApkSelector          pattern + CPU ABI selection
             ├── UpdateChecker        check logic + cache (UpdateStore)
             ├── ApkDownloader        download to cacheDir/lielugit-updates, Flow of progress
-            ├── ApkInstaller         FileProvider + ACTION_VIEW + permission helpers
+            ├── ApkInstaller         PackageInstaller sessions + APK validation + permission helpers
             └── HttpTransport        HttpURLConnection behind a small interface
 ```
 
@@ -412,7 +413,7 @@ To publish to Maven Central instead you need a Sonatype account, a verified `com
 - Public repositories only (no token support); anonymous GitHub API rate limit applies.
 - Only the *latest non-draft, non-prerelease* release is considered.
 - Downloads are not resumable; an interrupted download restarts from zero.
-- The library cannot install silently: Android always asks the user to confirm.
+- Android decides whether to require confirmation based on system version, the APK and device policy.
 
 ## License
 
